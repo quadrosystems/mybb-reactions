@@ -7,6 +7,7 @@ import ReactionCounter from './ReactionCounter';
 import ReactionPicker from './ReactionPicker';
 import LoadingIcon from './LoadingIcon';
 import * as api from './api';
+import { isReactionCodeInConfig } from './utils/emoji';
 import logger from './utils/logger';
 import { config } from './ReactionsPlugin';
 
@@ -34,13 +35,16 @@ const ReactionsContainer: React.FC<ReactionsContainerProps> = (props) => {
   const [reactions, setReactions] = React.useState<api.ReactionData[]>(initialReactions);
   const [isLoading, setIsLoading] = React.useState<boolean>(false);
   const [limitTooltipVisible, setLimitTooltipVisible] = React.useState(false);
+  const [saveError, setSaveError] = React.useState('');
 
-  const currentUserId: number = (window as any)['UserID'];
+  const currentUserId = Number((window as any)['UserID']);
+  const canReact = currentUserId > 1 && Number((window as any)['GroupID']) !== 3;
   const currentUserLogin: string = (window as any)['UserLogin'];
   const currentBoardID: number = (window as any)['BoardID'];
 
 
-  const reactionsSorted = [...reactions].sort(reactionsComparator);
+  // Keep the full set in state so late manual settings can also reveal reactions.
+  const reactionsSorted = reactions.filter(item => isReactionCodeInConfig(item.reactionCode)).sort(reactionsComparator);
 
   const currentUserReactionsNumber = reactionsSorted.reduce((n, reaction) => {
     return (reaction.users.some((user) => user.userId === currentUserId)) ? (n + 1) : n;
@@ -49,73 +53,36 @@ const ReactionsContainer: React.FC<ReactionsContainerProps> = (props) => {
 
 
   const toggleReaction = (reactionCode: string) => {
-
-    const currentUserReactionCodes = reactions.reduce<string[]>((acc, { reactionCode, users }) => {
-      const user = users.find(({ userId }) => (userId === currentUserId));
-      if (user) {
-        acc.push(reactionCode);
-      }
-      return acc;
-    }, []);
-
-    if (currentUserReactionCodes.includes(reactionCode)) {
-      // delete
-
-      const newReactions = [...reactions];
-      const reactionIx = newReactions.findIndex((reactionData) => reactionData.reactionCode === reactionCode);
-
-      newReactions[reactionIx].users = newReactions[reactionIx].users.filter(({ userId }) => (userId !== currentUserId));
-
-      if (newReactions[reactionIx].users.length === 0) {
-        newReactions.splice(reactionIx, 1);
-      }
-
-      setIsLoading(true);
-      api.reactionsDelete(currentBoardID, currentUserId, postId, reactionCode)
-        .then(() => {
-          setReactions(newReactions);
-        })
-        .catch((error) => { logger.error('Не удалось сохранить реакцию', error); })
-        .finally(() => { setIsLoading(false); });
-
-    } else {
-      // add
-
-      // Do not add reaction if limit is reached
-      if (isReactionsLimitReached) {
-        setLimitTooltipVisible(true);
-        setTimeout(() => {
-          setLimitTooltipVisible(false);
-        }, 1500);
-        return;
-      }
-
-      const newUser = {
-        userId: currentUserId,
-        userLogin: currentUserLogin,
-        reactedAt: Math.floor(Date.now() / 1000),
-      };
-
-      const newReactions = [...reactions];
-      const reactionIx = newReactions.findIndex((reactionData) => reactionData.reactionCode === reactionCode);
-      if (reactionIx === -1) {
-        newReactions.push({
-          reactionCode,
-          users: [newUser],
-        });
-      } else {
-        newReactions[reactionIx].users = [...newReactions[reactionIx].users, newUser]
-      }
-
-      setIsLoading(true);
-      api.reactionsAdd(currentBoardID, currentUserId, postId, reactionCode)
-        .then(() => {
-          setReactions(newReactions);
-        })
-        .catch((error) => { logger.error('Не удалось сохранить реакцию', error); })
-        .finally(() => { setIsLoading(false); });
-
+    if (!canReact || isLoading) return;
+    const reaction = reactions.find(item => item.reactionCode === reactionCode);
+    const users = reaction?.users || [];
+    const removing = users.some(user => user.userId === currentUserId);
+    if (!removing && isReactionsLimitReached) {
+      setLimitTooltipVisible(true);
+      setTimeout(() => setLimitTooltipVisible(false), 1500);
+      return;
     }
+
+    // The LabX subscription can change while this topic is open.
+    // Keep the last confirmed counters until Core accepts the change.
+    const save = removing ? api.reactionsDelete : api.reactionsAdd;
+    setSaveError('');
+    setIsLoading(true);
+    save(currentBoardID, currentUserId, postId, reactionCode)
+      .then(() => {
+        const nextUsers = removing
+          ? users.filter(user => user.userId !== currentUserId)
+          : [...users, { userId: currentUserId, userLogin: currentUserLogin, reactedAt: Math.floor(Date.now() / 1000) }];
+        const next = reactions.filter(item => item !== reaction);
+        if (nextUsers.length) next.push({ reactionCode, users: nextUsers });
+        setReactions(next);
+      })
+      .catch(error => {
+        const unavailable = error instanceof api.JsonRpcError && [-32011, -32012, -32013].includes(error.errorData?.code);
+        setSaveError(unavailable ? 'Реакции недоступны. Обновите страницу.' : 'Не удалось сохранить реакцию. Попробуйте ещё раз.');
+        logger.error('Не удалось сохранить реакцию', error);
+      })
+      .finally(() => setIsLoading(false));
   };
 
 
@@ -136,7 +103,7 @@ const ReactionsContainer: React.FC<ReactionsContainerProps> = (props) => {
         <ReactionCounter
           reactionCode={reactionData.reactionCode}
           users={reactionData.users}
-          disabled={isLoading || (currentUserId === 1)}
+          disabled={isLoading || !canReact}
           onClick={handleReactionCounterClick}
         />
       </div>
@@ -155,13 +122,13 @@ const ReactionsContainer: React.FC<ReactionsContainerProps> = (props) => {
     >
       <div>
         <Flipper flipKey={[
-          Number((currentUserId !== 1) && !isReactionsLimitReached).toString(),
+          Number(canReact && !isReactionsLimitReached).toString(),
           ...reactionsSorted.map((reactionData) => reactionData.reactionCode),
         ].join('|')}>
           <div className="reactions-container">
-            {(currentUserId !== 1) && !isReactionsLimitReached && (
+            {canReact && !isReactionsLimitReached && (
               <ReactionPicker
-                disabled={isLoading || (currentUserId === 1)}
+                disabled={isLoading}
                 onSelected={(reactionCode) => {
                   logger.debug('[onSelected()]', reactionCode);
                   toggleReaction(reactionCode);
@@ -176,6 +143,7 @@ const ReactionsContainer: React.FC<ReactionsContainerProps> = (props) => {
             </div>
           </div>
         </Flipper>
+        {saveError && <small role="alert">{saveError}</small>}
       </div>
     </Tippy>
   );

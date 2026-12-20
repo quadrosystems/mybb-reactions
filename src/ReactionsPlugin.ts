@@ -88,6 +88,12 @@ const setConfig = (newConfig?: Partial<Config>) => {
   emojiUtils.setConfig(config);
 
   logger.info(`SET CONFIG:`, config);
+  // A manual setConfig can follow the automatic render. Keep React state
+  // while applying the new limits, emoji filter and placement.
+  if (unsubscribe) {
+    roots.forEach(panel => panel.render());
+    refresh();
+  }
 }
 
 const getEnabledTopic = () => {
@@ -155,19 +161,27 @@ const getEnabledTopic = () => {
   return topic;
 };
 
-const roots = new Map<number, HTMLDivElement>();
+type Panel = { root: HTMLDivElement, render: () => void };
+const roots = new Map<number, Panel>();
 const pending = new Set<number>();
+
+const unmount = ({root}: Panel, id: number) => {
+  ReactDOM.unmountComponentAtNode(root);
+  root.remove();
+  roots.delete(id);
+};
 
 // On edit MyBB can replace the post contents. Reuse the live React panel
 // (including its state and listeners) instead of a copy of its HTML.
 const attach = (target: Element, root: HTMLDivElement) => {
-  if (target.contains(root)) return;
+  if (root.parentNode === target) return;
   const copy = target.querySelector('.reactions-root');
-  if (copy) copy.replaceWith(root);
+  if (copy && copy !== root) copy.replaceWith(root);
   else target.append(root);
 };
 
 const syncPosts = async () => {
+  if (stopIfReplaced()) return;
   const topic = getEnabledTopic();
   const targets = new Map<number, Element>();
   topic?.querySelectorAll('.post[id^="p"]').forEach((post) => {
@@ -178,15 +192,13 @@ const syncPosts = async () => {
     if (target) targets.set(id, target);
   });
 
-  roots.forEach((root, id) => {
+  roots.forEach((panel, id) => {
     const target = targets.get(id);
     if (target) {
-      attach(target, root);
+      attach(target, panel.root);
       targets.delete(id);
     } else {
-      ReactDOM.unmountComponentAtNode(root);
-      root.remove();
-      roots.delete(id);
+      unmount(panel, id);
     }
   });
 
@@ -197,6 +209,7 @@ const syncPosts = async () => {
   try {
     logger.info(`Loading reactions for posts: ${postIds.join(', ')}.`);
     const data = await api.reactionsIndex((window as any).BoardID, postIds);
+    if (stopIfReplaced()) return;
     const currentTopic = getEnabledTopic();
     if (!currentTopic) return;
 
@@ -211,12 +224,12 @@ const syncPosts = async () => {
 
       const root = document.createElement('div');
       root.className = 'reactions-root';
-      const panel = React.createElement(ReactionsContainer, {
-        postId: id,
-        reactions: reactions.filter(({ reactionCode }) => emojiUtils.isReactionCodeInConfig(reactionCode)),
-      });
-      ReactDOM.render(React.createElement(React.StrictMode, null, panel), root);
-      roots.set(id, root);
+      const render = () => {
+        const panel = React.createElement(ReactionsContainer, {postId: id, reactions});
+        ReactDOM.render(React.createElement(React.StrictMode, null, panel), root);
+      };
+      render();
+      roots.set(id, {root, render});
       attach(target, root);
     });
   } finally {
@@ -235,17 +248,41 @@ const refresh = () => {
   }).catch(error => logger.error('Не удалось загрузить реакции', error));
 };
 
-let listening = false;
+let unsubscribe: (() => void) | undefined;
+let stopped = false;
+
+// Older manual bundles start unconditionally and replace the global export.
+// Retire only our own handlers and panels, even if a request is still in flight.
+const stopIfReplaced = () => {
+  if (stopped) return true;
+  const current = forum.ReactionsPlugin;
+  if (current === plugin || typeof current?.init !== 'function' || typeof current.setConfig !== 'function') return false;
+  stopped = true;
+  document.removeEventListener('load', onScriptLoad, true);
+  unsubscribe?.();
+  unsubscribe = undefined;
+  roots.forEach(unmount);
+  return true;
+};
+
+const onScriptLoad = (event: Event) => {
+  if ((event.target as Element)?.tagName === 'SCRIPT') stopIfReplaced();
+};
+
 const start = () => {
-  if (!listening) {
+  if (stopIfReplaced()) return;
+  if (!unsubscribe) {
     const events = ['pun_main_ready', 'pun_post', 'pun_edit'];
     const $ = (window as any).jQuery || (window as any).$;
-    if (typeof $ === 'function' && $.fn && $.fn.on) {
-      $(document).on(events.join(' '), refresh);
+    if (typeof $ === 'function' && $.fn?.on && $.fn.off) {
+      const $document = $(document);
+      $document.on(events.join(' '), refresh);
+      unsubscribe = () => $document.off(events.join(' '), refresh);
     } else {
       events.forEach(event => document.addEventListener(event, refresh));
+      unsubscribe = () => events.forEach(event => document.removeEventListener(event, refresh));
     }
-    listening = true;
+    document.addEventListener('load', onScriptLoad, true);
   }
   refresh();
 };
@@ -259,13 +296,18 @@ const init = async () => {
   }
 };
 
-setConfig();
+const plugin = {
+  get config() { return config; },
+  init,
+  setConfig,
+};
+
+// LabX loads the script asynchronously, possibly after DOMContentLoaded.
+type ForumSettings = { sets?: { reactions?: Partial<Config> } };
+const forum = window as Window & { Rusff?: ForumSettings, RusffCore?: ForumSettings, ReactionsPlugin?: typeof plugin };
+setConfig(forum.RusffCore?.sets?.reactions || forum.Rusff?.sets?.reactions);
 init();
 
 export { config };
 
-export default {
-  get config() { return config; },
-  init,
-  setConfig,
-}
+export default plugin;

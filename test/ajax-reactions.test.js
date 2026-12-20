@@ -11,7 +11,7 @@ const pluginCode = compile('src/ReactionsPlugin.ts');
 const emojiCode = compile('src/utils/emoji.ts');
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function fixture(config = {}) {
+function fixture(config, initialSettings) {
   const posts = new Map(), events = new Map(), requests = [], errors = [];
   const topic = {
     getAttribute: key => ({'data-topic-id': '4', 'data-forum-id': '2', 'data-cat-id': '1'})[key],
@@ -24,23 +24,31 @@ function fixture(config = {}) {
     querySelectorAll: topic.querySelectorAll,
     createElement: () => ({classList: {add() {}}, remove() {}}),
     addEventListener: (name, handler) => events.set(name, handler),
+    removeEventListener(name, handler) {
+      if (events.get(name) === handler) events.delete(name);
+    },
   };
   function add(id, selector = '.post-body') {
     const panels = [];
     const target = {
       contains: root => panels.includes(root),
       querySelector: () => panels[0],
-      append: root => panels.push(root),
+      append(root) { root.parentNode = target; panels.push(root); },
     };
     posts.set(id, {id, querySelector: name => name === selector ? target : null});
     return panels;
   }
-  function fire(name) {
-    if (events.has(name)) events.get(name)({type: name});
+  function fire(name, target) {
+    if (events.has(name)) events.get(name)({type: name, target});
   }
   const jQuery = () => jQuery.fn;
-  jQuery.fn = {on: (names, handler) => names.split(' ').forEach(name => events.set(name, handler))};
-  const window = {BoardID: 42, jQuery, addEventListener: document.addEventListener};
+  jQuery.fn = {
+    on: (names, handler) => names.split(' ').forEach(name => events.set(name, handler)),
+    off: (names, handler) => names.split(' ').forEach(name => document.removeEventListener(name, handler)),
+  };
+  const window = {BoardID: 42, jQuery, addEventListener: document.addEventListener,
+    Rusff: {sets: {reactions: initialSettings}}};
+  if (initialSettings) document.readyState = 'complete';
 
   // Exercise the real configuration and filter. Stand in for MyBB, React DOM and Core.
   const emoji = {};
@@ -59,15 +67,43 @@ function fixture(config = {}) {
   };
   const plugin = {};
   vm.runInNewContext(pluginCode, {exports: plugin, require: id => modules[id] || require(id), window, document, process});
-  plugin.default.setConfig(config);
+  if (config) plugin.default.setConfig(config);
   function ready() {
     document.readyState = 'interactive';
     fire('DOMContentLoaded');
   }
-  return {add, fire, ready, requests, errors, posts, plugin: plugin.default};
+  window.ReactionsPlugin = plugin.default;
+  return {add, fire, ready, requests, errors, posts, emoji, events, window, plugin: plugin.default};
 }
 
 async function check() {
+  const lab = fixture(null, {elemSelector: '.post-content', limitReactionsNumber: 1});
+  const labPanel = lab.add('p45', '.post-content');
+  await flush();
+  assert.equal(lab.requests.length, 1, 'LabX config must apply before the first request after DOM ready');
+  assert.equal(lab.plugin.config.limitReactionsNumber, 1);
+  lab.requests[0].resolve([{postId: 45, reactions: []}]);
+  await flush();
+  assert.equal(labPanel.length, 1);
+  console.log('PASS asynchronous LabX settings before initial render');
+
+  const latePanel = lab.add('p46', '.post-content');
+  lab.fire('pun_post');
+  await flush();
+  lab.window.ReactionsPlugin = {init() {}, setConfig() {}};
+  lab.fire('load', {tagName: 'SCRIPT'});
+  assert(labPanel[0].unmounted);
+  for (const name of ['pun_main_ready', 'pun_post', 'pun_edit', 'load']) {
+    assert(!lab.events.has(name), name + ' handler must be removed');
+  }
+  lab.requests[1].resolve([{postId: 46, reactions: []}]);
+  lab.plugin.init();
+  await flush();
+  assert.equal(latePanel.length, 0, 'a stale response cannot mount a second panel');
+  assert.equal(lab.requests.length, 2);
+  assert.deepEqual(lab.errors, []);
+  console.log('PASS late manual replacement removes listeners and ignores pending responses');
+
   const f = fixture();
   const original = f.add('p46');
   f.ready();
@@ -110,7 +146,8 @@ async function check() {
   })));
   await flush();
   assert.equal(replacement.length, 1);
-  assert.deepEqual(replacement[0].props.reactions.map(r => r.reactionCode), ['apple', '_cat']);
+  const codes = replacement[0].props.reactions.map(r => r.reactionCode);
+  assert.deepEqual(codes.filter(custom.emoji.isReactionCodeInConfig), ['apple', '_cat']);
   const edited = custom.add('p48', '.post-content');
   custom.fire('pun_edit');
   await flush();

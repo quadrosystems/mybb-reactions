@@ -12,7 +12,7 @@ const ReactionCounterTooltipContent: React.FC<{ users: api.UserData[] }> = (prop
   const { users } = props;
 
   const TOOLTIP_NAMES_MAX = 5;
-  const currentUserId: number = (window as any)['UserID'];
+  const currentUserId = Number((window as any)['UserID']);
 
   const names = [];
   let skippedCount = 0;
@@ -93,7 +93,7 @@ const ReactionCounter: React.FC<ReactionCounterProps> = (props) => {
     };
   }, [buttonRef]);
 
-  const currentUserId: number = (window as any)['UserID'];
+  const currentUserId = Number((window as any)['UserID']);
 
   const count = users.length;
   const reacted = users.find((user) => (user.userId === currentUserId)) !== undefined;
