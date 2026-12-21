@@ -6,7 +6,6 @@ import ReactionsContainer from './ReactionsContainer';
 import * as api from './api';
 import * as emojiUtils from './utils/emoji';
 import logger from './utils/logger';
-// import * as testingUtils from './utils/testing';
 
 type NormalCategory = 'people' | 'nature' | 'foods' | 'activity' | 'places' | 'objects' | 'symbols' | 'flags';
 
@@ -91,14 +90,13 @@ const setConfig = (newConfig?: Partial<Config>) => {
   logger.info(`SET CONFIG:`, config);
 }
 
-const run = async () => {
-  logger.info(`Starting run(), config.disable=${config.disable}`);
-  if (config.disable) {
+const getEnabledTopic = () => {
+  const topic = document.getElementById('pun-viewtopic');
+  if (!topic || config.disable) {
     return;
   }
 
-
-  const topicId = parseInt(document.getElementById('pun-viewtopic').getAttribute('data-topic-id'), 10);
+  const topicId = parseInt(topic.getAttribute('data-topic-id'), 10);
   logger.debug([
     `Current page's topicId=${topicId};`,
     `config.excludeTopicIds=${config.excludeTopicIds && ('[' + config.excludeTopicIds.join(',') + '];')}`,
@@ -117,7 +115,7 @@ const run = async () => {
     return;
   }
 
-  const forumId = parseInt(document.getElementById('pun-viewtopic').getAttribute('data-forum-id'), 10);
+  const forumId = parseInt(topic.getAttribute('data-forum-id'), 10);
   logger.debug([
     `Current page's forumId=${forumId};`,
     `config.excludeForumIds=${config.excludeForumIds && ('[' + config.excludeForumIds.join(',') + '];')}`,
@@ -136,7 +134,7 @@ const run = async () => {
     return;
   }
 
-  const forumCategoryId = parseInt(document.getElementById('pun-viewtopic').getAttribute('data-cat-id'), 10);
+  const forumCategoryId = parseInt(topic.getAttribute('data-cat-id'), 10);
   logger.debug([
     `Current page's forumCategoryId=${forumCategoryId};`,
     `config.excludeForumCategoryIds=${config.excludeForumCategoryIds && ('[' + config.excludeForumCategoryIds.join(',') + '];')}`,
@@ -154,92 +152,120 @@ const run = async () => {
     logger.info(`This page's forumCategoryId is not in config.includeForumCategoryIds.`);
     return;
   }
+  return topic;
+};
 
+const roots = new Map<number, HTMLDivElement>();
+const pending = new Set<number>();
 
-  const collectPagePostIds = () => {
-    return Array.from(document.querySelectorAll('.post')).map((elem) => {
-      return parseInt(elem.id.slice(1).toString(), 10);
-    })
-  };
+// On edit MyBB can replace the post contents. Reuse the live React panel
+// (including its state and listeners) instead of a copy of its HTML.
+const attach = (target: Element, root: HTMLDivElement) => {
+  if (target.contains(root)) return;
+  const copy = target.querySelector('.reactions-root');
+  if (copy) copy.replaceWith(root);
+  else target.append(root);
+};
 
-  const boardId = (window as any)['BoardID'];
-  const postIds = collectPagePostIds();
-
-  logger.info(`POST IDS ON THIS PAGE: ${collectPagePostIds().join(', ')}.`);
-
-  let reactionsIndexData = await api.reactionsIndex(boardId, postIds);
-  logger.debug(`reactionsIndexData:`, reactionsIndexData);
-
-
-  // log warning about reactions not included in config
-  const _warnAboutReactionsNotInConfig = () => {
-    const reactionCodes = reactionsIndexData.map(({ reactions }) => reactions.map(({ reactionCode }) => reactionCode)).flat();
-    const reactionCodesUnique = Array.from(new Set(reactionCodes));
-    const reactionCodesNotInConfig = reactionCodesUnique.filter((reactionCode) => !emojiUtils.isReactionCodeInConfig(reactionCode));
-    if (reactionCodesNotInConfig.length !== 0) {
-      logger.debug(`SOME REACTION CODES PRESENT IN DB, BUT NOT INCLUDED IN CONFIG:`, reactionCodesNotInConfig);
-    }
-  };
-  _warnAboutReactionsNotInConfig();
-
-  // filter reactions not included in config
-  reactionsIndexData = reactionsIndexData.map(({ postId, reactions }) => {
-    return {
-      postId,
-      reactions: reactions.filter((reactionData) => emojiUtils.isReactionCodeInConfig(reactionData.reactionCode))
-    };
-  })
-
-
-  reactionsIndexData.forEach((postData) => {
-    // Для тестирования тултипа:
-    // postData.reactions = testingUtils._testAddFakeUsers(postData.reactions);
-
-    const postElem = document.getElementById(`p${postData.postId}`);
-
-    const rootElem = document.createElement('div');
-    rootElem.classList.add('reactions-root');
-
-    let createdElement: any = React.createElement(
-      ReactionsContainer,
-      { postId: postData.postId, reactions: postData.reactions }
-    );
-    createdElement = React.createElement(React.StrictMode, null, createdElement);
-    ReactDOM.render(createdElement, rootElem);
-
-    postElem.querySelector(config.elemSelector).append(rootElem);
-
+const syncPosts = async () => {
+  const topic = getEnabledTopic();
+  const targets = new Map<number, Element>();
+  topic?.querySelectorAll('.post[id^="p"]').forEach((post) => {
+    if (!/^p[1-9]\d*$/.test(post.id)) return;
+    const id = Number(post.id.slice(1));
+    if (!Number.isSafeInteger(id) || pending.has(id)) return;
+    const target = post.querySelector(config.elemSelector);
+    if (target) targets.set(id, target);
   });
 
-}
+  roots.forEach((root, id) => {
+    const target = targets.get(id);
+    if (target) {
+      attach(target, root);
+      targets.delete(id);
+    } else {
+      ReactDOM.unmountComponentAtNode(root);
+      root.remove();
+      roots.delete(id);
+    }
+  });
+
+  if (!targets.size) return;
+
+  const postIds = Array.from(targets.keys());
+  postIds.forEach(id => pending.add(id));
+  try {
+    logger.info(`Loading reactions for posts: ${postIds.join(', ')}.`);
+    const data = await api.reactionsIndex((window as any).BoardID, postIds);
+    const currentTopic = getEnabledTopic();
+    if (!currentTopic) return;
+
+    data.forEach(({ postId, reactions }) => {
+      const id = Number(postId);
+      if (!targets.has(id) || roots.has(id)) return;
+      // An edit may have replaced the target while the request was in flight.
+      const post = document.getElementById(`p${id}`);
+      if (!post || !currentTopic.contains(post)) return;
+      const target = post.querySelector(config.elemSelector);
+      if (!target) return;
+
+      const root = document.createElement('div');
+      root.className = 'reactions-root';
+      const panel = React.createElement(ReactionsContainer, {
+        postId: id,
+        reactions: reactions.filter(({ reactionCode }) => emojiUtils.isReactionCodeInConfig(reactionCode)),
+      });
+      ReactDOM.render(React.createElement(React.StrictMode, null, panel), root);
+      roots.set(id, root);
+      attach(target, root);
+    });
+  } finally {
+    postIds.forEach(id => pending.delete(id));
+  }
+};
+
+// Wait for the forum and other handlers to finish updating the post markup.
+let scheduled = false;
+const refresh = () => {
+  if (scheduled) return;
+  scheduled = true;
+  Promise.resolve().then(() => {
+    scheduled = false;
+    return syncPosts();
+  }).catch(error => logger.error('Не удалось загрузить реакции', error));
+};
+
+let listening = false;
+const start = () => {
+  if (!listening) {
+    const events = ['pun_main_ready', 'pun_post', 'pun_edit'];
+    const $ = (window as any).jQuery || (window as any).$;
+    if (typeof $ === 'function' && $.fn && $.fn.on) {
+      $(document).on(events.join(' '), refresh);
+    } else {
+      events.forEach(event => document.addEventListener(event, refresh));
+    }
+    listening = true;
+  }
+  refresh();
+};
 
 const init = async () => {
-  setConfig({});
-
-  if (document.location.pathname !== '/viewtopic.php') {
-    logger.debug('Page path is not "/viewtopic.php", plugin will not be loaded.')
-    return
-  }
-
-  if (document.readyState === "loading") {
-    window.addEventListener('DOMContentLoaded', () => {
-      run();
-    });
+  if (document.location.pathname !== '/viewtopic.php') return;
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', start, { once: true });
   } else {
-    run();
+    start();
   }
-}
+};
 
+setConfig();
 init();
 
-
-// Так экспортировать конфиг для использования в реакт-компонентах - спорное решение,
-// но самое удобное пока.
 export { config };
 
 export default {
-  config,
-
+  get config() { return config; },
   init,
   setConfig,
 }
